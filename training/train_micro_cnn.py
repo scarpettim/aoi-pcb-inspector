@@ -93,6 +93,85 @@ def extract_patch(
     return patch
 
 
+def _parse_defect_boxes(ann_path: Path) -> list[tuple[int, int, int, int, int]]:
+    """Read ground-truth defect bounding boxes ``(x1, y1, x2, y2, cls_id)``."""
+    boxes: list[tuple[int, int, int, int, int]] = []
+    for line in ann_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+        nums = [int(v) for v in re.split(r"[,\s]+", line.strip()) if v]
+        if len(nums) >= 5 and 1 <= nums[4] <= 6:
+            boxes.append((nums[0], nums[1], nums[2], nums[3], nums[4]))
+    return boxes
+
+
+def _sample_aug_params(is_train: bool, rng: np.random.Generator) -> tuple[float, int]:
+    """Sample rotation angle and binarization threshold for patch extraction."""
+    angle = float(rng.uniform(0, 360)) if is_train else 0.0
+    thresh = int(rng.integers(95, 160)) if is_train else 127
+    return angle, thresh
+
+
+def _sample_defect_patches(
+    img: np.ndarray,
+    boxes: list[tuple[int, int, int, int, int]],
+    is_train: bool,
+    defect_repeats: int,
+    rng: np.random.Generator,
+) -> tuple[list[np.ndarray], list[int]]:
+    """Extract jittered defect patches from all annotated boxes on one board."""
+    xs: list[np.ndarray] = []
+    ys: list[int] = []
+    reps = defect_repeats if is_train else 1
+    max_jit = 12 if is_train else 8
+    for x1, y1, x2, y2, cls_id in boxes:
+        cx0, cy0 = (x1 + x2) // 2, (y1 + y2) // 2
+        for _ in range(reps):
+            cx = cx0 + int(rng.integers(-max_jit, max_jit + 1))
+            cy = cy0 + int(rng.integers(-max_jit, max_jit + 1))
+            angle, thresh = _sample_aug_params(is_train, rng)
+            xs.append(extract_patch(img, cx, cy, angle_deg=angle, bin_thresh=thresh))
+            ys.append(cls_id)
+    return xs, ys
+
+
+def _overlaps_any_box(
+    cx: int,
+    cy: int,
+    boxes: list[tuple[int, int, int, int, int]],
+    margin: int = 12,
+) -> bool:
+    """Return ``True`` if the 64x64 crop centered at ``(cx, cy)`` touches any defect."""
+    x1, y1 = cx - CROP_SIZE // 2, cy - CROP_SIZE // 2
+    x2, y2 = x1 + CROP_SIZE, y1 + CROP_SIZE
+    return any(
+        not (x2 < bx1 - margin or x1 > bx2 + margin or y2 < by1 - margin or y1 > by2 + margin)
+        for bx1, by1, bx2, by2, _ in boxes
+    )
+
+
+def _sample_ok_patches(
+    img: np.ndarray,
+    boxes: list[tuple[int, int, int, int, int]],
+    is_train: bool,
+    ok_per_image: int,
+    rng: np.random.Generator,
+) -> list[np.ndarray]:
+    """Sample up to ``ok_per_image`` defect-free patches with track content."""
+    h, w = img.shape
+    patches: list[np.ndarray] = []
+    tries = 0
+    while len(patches) < ok_per_image and tries < 120:
+        tries += 1
+        cx = int(rng.integers(CROP_SIZE // 2, w - CROP_SIZE // 2))
+        cy = int(rng.integers(CROP_SIZE // 2, h - CROP_SIZE // 2))
+        if _overlaps_any_box(cx, cy, boxes):
+            continue
+        angle, thresh = _sample_aug_params(is_train, rng)
+        patch = extract_patch(img, cx, cy, angle_deg=angle, bin_thresh=thresh)
+        if 0.03 < float(patch.mean()) / 255.0 < 0.97:
+            patches.append(patch)
+    return patches
+
+
 def build_patch_dataset(
     items: list[tuple[Path, Path | None, Path]],
     is_train: bool = True,
@@ -106,57 +185,18 @@ def build_patch_dataset(
     rng = local_rng if local_rng is not None else np.random.default_rng(DEFAULT_SEED)
     xs: list[np.ndarray] = []
     ys: list[int] = []
-    margin = 12
 
     for test_path, _, ann_path in items:
         img = cv2.imread(str(test_path), cv2.IMREAD_GRAYSCALE)
         if img is None:
             continue
-        h, w = img.shape
-        boxes: list[tuple[int, int, int, int, int]] = []
-        for line in ann_path.read_text(encoding="utf-8", errors="ignore").splitlines():
-            nums = [int(v) for v in re.split(r"[,\s]+", line.strip()) if v]
-            if len(nums) >= 5 and 1 <= nums[4] <= 6:
-                boxes.append((nums[0], nums[1], nums[2], nums[3], nums[4]))
-
-        for x1, y1, x2, y2, cls_id in boxes:
-            cx0, cy0 = (x1 + x2) // 2, (y1 + y2) // 2
-            reps = defect_repeats if is_train else 1
-            for _ in range(reps):
-                max_jit = 12 if is_train else 8
-                cx = cx0 + int(rng.integers(-max_jit, max_jit + 1))
-                cy = cy0 + int(rng.integers(-max_jit, max_jit + 1))
-                angle = float(rng.uniform(0, 360)) if is_train else 0.0
-                thresh = int(rng.integers(95, 160)) if is_train else 127
-                xs.append(extract_patch(img, cx, cy, angle_deg=angle, bin_thresh=thresh))
-                ys.append(cls_id)
-
-        found_ok, tries = 0, 0
-        while found_ok < ok_per_image and tries < 120:
-            tries += 1
-            cx = int(rng.integers(CROP_SIZE // 2, w - CROP_SIZE // 2))
-            cy = int(rng.integers(CROP_SIZE // 2, h - CROP_SIZE // 2))
-            x1, y1 = cx - CROP_SIZE // 2, cy - CROP_SIZE // 2
-            x2, y2 = x1 + CROP_SIZE, y1 + CROP_SIZE
-            overlap = any(
-                not (
-                    x2 < bx1 - margin
-                    or x1 > bx2 + margin
-                    or y2 < by1 - margin
-                    or y1 > by2 + margin
-                )
-                for bx1, by1, bx2, by2, _ in boxes
-            )
-            if overlap:
-                continue
-            angle = float(rng.uniform(0, 360)) if is_train else 0.0
-            thresh = int(rng.integers(95, 160)) if is_train else 127
-            patch = extract_patch(img, cx, cy, angle_deg=angle, bin_thresh=thresh)
-            ratio = float(patch.mean()) / 255.0
-            if 0.03 < ratio < 0.97:
-                xs.append(patch)
-                ys.append(0)
-                found_ok += 1
+        boxes = _parse_defect_boxes(ann_path)
+        def_x, def_y = _sample_defect_patches(img, boxes, is_train, defect_repeats, rng)
+        ok_x = _sample_ok_patches(img, boxes, is_train, ok_per_image, rng)
+        xs.extend(def_x)
+        ys.extend(def_y)
+        xs.extend(ok_x)
+        ys.extend([0] * len(ok_x))
 
     x_arr = (np.array(xs, dtype=np.float32) / 255.0)[..., np.newaxis]
     y_arr = np.array(ys, dtype=np.int32)

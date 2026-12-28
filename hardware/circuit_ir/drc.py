@@ -326,6 +326,139 @@ def _boxes_overlap(a: BodyBox, b: BodyBox, tol_mm: float = 1e-6) -> bool:
     )
 
 
+def _check_pin_placement(
+    pins: list[PinSpec],
+) -> tuple[dict[tuple[int, int], PinSpec], list[str]]:
+    """Validate pin bounds, hole uniqueness, and M3 mounting-hole clearance."""
+    collisions: list[str] = []
+    pin_by_hole: dict[tuple[int, int], PinSpec] = {}
+    for pin in pins:
+        hole = (pin.col, pin.row)
+        if not (0 <= pin.col < GRID_COLS and 0 <= pin.row < GRID_ROWS):
+            collisions.append(f"Out-of-bounds pin {pin.component}.{pin.pin_name} at {hole}")
+        if hole in pin_by_hole:
+            other = pin_by_hole[hole]
+            collisions.append(
+                f"Hole collision at {hole}: {other.component}.{other.pin_name} vs "
+                f"{pin.component}.{pin.pin_name}"
+            )
+        else:
+            pin_by_hole[hole] = pin
+
+        px, py = grid_to_mm(pin.col, pin.row)
+        for mc, mr in M3_HOLES_GRID:
+            mx, my = grid_to_mm(mc, mr)
+            if math.hypot(px - mx, py - my) < M3_KEEP_OUT_MM:
+                collisions.append(
+                    f"M3 keep-out violation: {pin.component}.{pin.pin_name} at {hole}"
+                )
+    return pin_by_hole, collisions
+
+
+def _check_body_overlaps(bodies: list[BodyBox]) -> list[str]:
+    """Check all unordered pairs of 2D physical component footprints for overlap."""
+    overlaps: list[str] = []
+    for i, body_a in enumerate(bodies):
+        for body_b in bodies[i + 1 :]:
+            if _boxes_overlap(body_a, body_b):
+                overlaps.append(f"Body overlap: {body_a.component} vs {body_b.component}")
+    return overlaps
+
+
+def _claim_cell_net(
+    cell_net: dict[tuple[int, int], str],
+    cell: tuple[int, int],
+    net: str,
+    context: str,
+    shorts: list[str],
+) -> None:
+    """Assign a lattice cell to ``net``, recording a short if owned by another net."""
+    existing = cell_net.get(cell)
+    if existing is not None and existing != net:
+        shorts.append(f"{context} short at {cell}: net '{existing}' vs '{net}'")
+    cell_net[cell] = net
+
+
+def _build_copper_graph(
+    pin_by_hole: dict[tuple[int, int], PinSpec],
+) -> tuple[dict[tuple[int, int], set[tuple[int, int]]], list[str]]:
+    """Expand bottom copper tracks and jumpers into an undirected connectivity graph."""
+    shorts: list[str] = []
+    cell_net: dict[tuple[int, int], str] = {}
+    graph: dict[tuple[int, int], set[tuple[int, int]]] = collections.defaultdict(set)
+
+    for hole, pin in pin_by_hole.items():
+        cell_net[hole] = pin.net
+        graph[hole]
+
+    for _, _, net, waypoints in BOTTOM_TRACKS:
+        for seg_idx in range(len(waypoints) - 1):
+            cells = _expand_orthogonal_segment(waypoints[seg_idx], waypoints[seg_idx + 1])
+            for idx_c, cell in enumerate(cells):
+                _claim_cell_net(cell_net, cell, net, "Bottom copper", shorts)
+                if idx_c > 0:
+                    prev = cells[idx_c - 1]
+                    graph[prev].add(cell)
+                    graph[cell].add(prev)
+
+    for _, net, waypoints in JUMPERS:
+        start_hole, end_hole = waypoints[0], waypoints[-1]
+        _claim_cell_net(cell_net, start_hole, net, "Jumper endpoint", shorts)
+        _claim_cell_net(cell_net, end_hole, net, "Jumper endpoint", shorts)
+        graph[start_hole].add(end_hole)
+        graph[end_hole].add(start_hole)
+
+    return graph, shorts
+
+
+def _bfs_reachable(
+    graph: dict[tuple[int, int], set[tuple[int, int]]], start: tuple[int, int]
+) -> set[tuple[int, int]]:
+    """Return all lattice coordinates reachable from ``start`` in ``graph``."""
+    visited: set[tuple[int, int]] = {start}
+    queue: collections.deque[tuple[int, int]] = collections.deque([start])
+    while queue:
+        cur = queue.popleft()
+        for nxt in graph[cur]:
+            if nxt not in visited:
+                visited.add(nxt)
+                queue.append(nxt)
+    return visited
+
+
+def _check_net_continuity(
+    pins: list[PinSpec],
+    pin_by_hole: dict[tuple[int, int], PinSpec],
+    graph: dict[tuple[int, int], set[tuple[int, int]]],
+    shorts: list[str],
+) -> tuple[int, int, list[str]]:
+    """Verify every electrical net is fully connected and isolated from other nets."""
+    pins_by_net: dict[str, list[tuple[int, int]]] = collections.defaultdict(list)
+    for pin in pins:
+        pins_by_net[pin.net].append((pin.col, pin.row))
+
+    disconnected: list[str] = []
+    connected_count = 0
+
+    for net, net_holes in sorted(pins_by_net.items()):
+        visited = _bfs_reachable(graph, net_holes[0])
+        missing = [h for h in net_holes if h not in visited]
+        if missing:
+            disconnected.append(f"{net}: unreachable pins {missing}")
+        else:
+            connected_count += 1
+
+        foreign = [
+            f"{pin_by_hole[h].component}.{pin_by_hole[h].pin_name}({pin_by_hole[h].net})@{h}"
+            for h in visited
+            if h in pin_by_hole and pin_by_hole[h].net != net
+        ]
+        if foreign:
+            shorts.append(f"Cross-net bridge from '{net}' to {foreign}")
+
+    return len(pins_by_net), connected_count, disconnected
+
+
 def run_drc() -> DRCReport:
     """Execute full geometric and electrical DRC on the PP-UM2 v4 layout.
 
@@ -345,117 +478,16 @@ def run_drc() -> DRCReport:
         when valid).
     """
     pins, bodies = get_components_v4()
-
-    # --- 1. Pin collision, bounds, and M3 clearance checks ---
-    pin_collisions: list[str] = []
-    pin_by_hole: dict[tuple[int, int], PinSpec] = {}
-    for pin in pins:
-        hole = (pin.col, pin.row)
-        if not (0 <= pin.col < GRID_COLS and 0 <= pin.row < GRID_ROWS):
-            pin_collisions.append(f"Out-of-bounds pin {pin.component}.{pin.pin_name} at {hole}")
-        if hole in pin_by_hole:
-            other = pin_by_hole[hole]
-            pin_collisions.append(
-                f"Hole collision at {hole}: {other.component}.{other.pin_name} vs "
-                f"{pin.component}.{pin.pin_name}"
-            )
-        else:
-            pin_by_hole[hole] = pin
-
-        px, py = grid_to_mm(pin.col, pin.row)
-        for mc, mr in M3_HOLES_GRID:
-            mx, my = grid_to_mm(mc, mr)
-            if math.hypot(px - mx, py - my) < M3_KEEP_OUT_MM:
-                pin_collisions.append(
-                    f"M3 keep-out violation: {pin.component}.{pin.pin_name} at {hole}"
-                )
-
-    # --- 2. Physical 2D component body overlap check ---
-    body_overlaps: list[str] = []
-    for i in range(len(bodies)):
-        for j in range(i + 1, len(bodies)):
-            if _boxes_overlap(bodies[i], bodies[j]):
-                body_overlaps.append(
-                    f"Body overlap: {bodies[i].component} vs {bodies[j].component}"
-                )
-
-    # --- 3. Bottom-layer copper short-circuit check + connectivity graph ---
-    short_circuits: list[str] = []
-    cell_net: dict[tuple[int, int], str] = {}
-    graph: dict[tuple[int, int], set[tuple[int, int]]] = collections.defaultdict(set)
-
-    # Seed cell ownership with component pins
-    for hole, pin in pin_by_hole.items():
-        cell_net[hole] = pin.net
-        graph[hole]  # ensure isolated node exists in graph
-
-    # Expand every orthogonal bottom track cell-by-cell
-    for _, _, net, waypoints in BOTTOM_TRACKS:
-        for seg_idx in range(len(waypoints) - 1):
-            cells = _expand_orthogonal_segment(waypoints[seg_idx], waypoints[seg_idx + 1])
-            for idx_c, cell in enumerate(cells):
-                existing = cell_net.get(cell)
-                if existing is not None and existing != net:
-                    short_circuits.append(
-                        f"Bottom copper short at {cell}: net '{existing}' vs '{net}'"
-                    )
-                cell_net[cell] = net
-                if idx_c > 0:
-                    prev = cells[idx_c - 1]
-                    graph[prev].add(cell)
-                    graph[cell].add(prev)
-
-    # Add insulated jumpers (electrically connect endpoints only)
-    for _, net, waypoints in JUMPERS:
-        start_hole, end_hole = waypoints[0], waypoints[-1]
-        for ep in (start_hole, end_hole):
-            existing = cell_net.get(ep)
-            if existing is not None and existing != net:
-                short_circuits.append(
-                    f"Jumper endpoint short at {ep}: net '{existing}' vs '{net}'"
-                )
-            cell_net[ep] = net
-        graph[start_hole].add(end_hole)
-        graph[end_hole].add(start_hole)
-
-    # --- 4. Net continuity check (all 19/19 nets) ---
-    pins_by_net: dict[str, list[tuple[int, int]]] = collections.defaultdict(list)
-    for pin in pins:
-        pins_by_net[pin.net].append((pin.col, pin.row))
-
-    disconnected_nets: list[str] = []
-    connected_count = 0
-
-    for net, net_holes in sorted(pins_by_net.items()):
-        visited: set[tuple[int, int]] = set()
-        queue: collections.deque[tuple[int, int]] = collections.deque([net_holes[0]])
-        visited.add(net_holes[0])
-        while queue:
-            cur = queue.popleft()
-            for nxt in graph[cur]:
-                if nxt not in visited:
-                    visited.add(nxt)
-                    queue.append(nxt)
-
-        # Ensure every pin of this net is reachable
-        missing = [h for h in net_holes if h not in visited]
-        if missing:
-            disconnected_nets.append(f"{net}: unreachable pins {missing}")
-        else:
-            connected_count += 1
-
-        # Ensure BFS never wandered into a pin belonging to another net
-        foreign = [
-            f"{pin_by_hole[h].component}.{pin_by_hole[h].pin_name}({pin_by_hole[h].net})@{h}"
-            for h in visited
-            if h in pin_by_hole and pin_by_hole[h].net != net
-        ]
-        if foreign:
-            short_circuits.append(f"Cross-net bridge from '{net}' to {foreign}")
+    pin_by_hole, pin_collisions = _check_pin_placement(pins)
+    body_overlaps = _check_body_overlaps(bodies)
+    graph, short_circuits = _build_copper_graph(pin_by_hole)
+    net_count, connected_count, disconnected_nets = _check_net_continuity(
+        pins, pin_by_hole, graph, short_circuits
+    )
 
     return DRCReport(
         pin_count=len(pins),
-        net_count=len(pins_by_net),
+        net_count=net_count,
         connected_nets=connected_count,
         pin_collisions=pin_collisions,
         body_overlaps=body_overlaps,

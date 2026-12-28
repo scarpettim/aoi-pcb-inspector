@@ -158,6 +158,119 @@ def evaluate_bucket(
     }
 
 
+def _resolve_board_paths(unseen_dir: Path, img_id: str, grp: str) -> tuple[Path, Path, Path]:
+    """Resolve test image, template image, and annotation paths for a DeepPCB board."""
+    test_p = unseen_dir / "test_images" / f"{img_id}_test.jpg"
+    temp_p = unseen_dir / "template_images" / f"{img_id}_temp.jpg"
+    ann_p = unseen_dir / "labels" / f"{img_id}.txt"
+    if not test_p.is_file():
+        test_p = unseen_dir / "test_images" / f"{grp}_{img_id}_test.jpg"
+        temp_p = unseen_dir / "template_images" / f"{grp}_{img_id}_temp.jpg"
+        ann_p = unseen_dir / "labels" / f"{grp}_{img_id}.txt"
+    return test_p, temp_p, ann_p
+
+
+def _scan_unseen_boards(
+    test_rows: list[dict[str, str]],
+    unseen_dir: Path,
+    train_per_group: collections.Counter[str],
+    interp: Any,
+    stride: int,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Scan all unseen test boards and split records into shared vs novel families."""
+    t0 = time.perf_counter()
+    shared_recs: list[dict[str, Any]] = []
+    novel_recs: list[dict[str, Any]] = []
+
+    for idx, row in enumerate(test_rows, start=1):
+        img_id, grp = row["id"], row["group"]
+        test_p, temp_p, ann_p = _resolve_board_paths(unseen_dir, img_id, grp)
+        if not test_p.is_file() or not ann_p.is_file():
+            continue
+
+        raw_def, _ = scan_raw(
+            prepare_half_scale(test_p),
+            interp,
+            stride=stride,
+            min_conf=0.70,
+            min_ratio=0.002,
+            max_ratio=0.998,
+        )
+        raw_ok = (
+            scan_raw(
+                prepare_half_scale(temp_p),
+                interp,
+                stride=stride,
+                min_conf=0.70,
+                min_ratio=0.002,
+                max_ratio=0.998,
+            )[0]
+            if temp_p.is_file()
+            else None
+        )
+        rec = {
+            "id": img_id,
+            "group": grp,
+            "raw_def": raw_def,
+            "raw_ok": raw_ok,
+            "gts": read_gts(ann_p),
+        }
+        (novel_recs if train_per_group[grp] == 0 else shared_recs).append(rec)
+
+        if idx % 50 == 0 or idx == len(test_rows):
+            logger.info("Progress: %d/%d boards (%.1fs)", idx, len(test_rows), time.perf_counter() - t0)
+
+    return shared_recs, novel_recs
+
+
+def _format_class_recall(metrics: dict[str, Any] | None, cls_id: int) -> str:
+    """Format ``tp/tot (pct%)`` recall string for a single defect class."""
+    if metrics is None:
+        return "-"
+    tp = metrics["cls_tp"][cls_id]
+    tot = metrics["cls_tot"][cls_id]
+    return f"{tp:3d}/{tot:3d} ({100.0 * tp / max(1, tot):5.1f}%)"
+
+
+def _log_benchmark_tables(
+    shared_recs: list[dict[str, Any]], novel_recs: list[dict[str, Any]]
+) -> None:
+    """Log overall and per-class benchmark metrics at thresholds 0.80 and 0.90."""
+    all_recs = shared_recs + novel_recs
+    buckets = (
+        ("All (unseen_test)", all_recs),
+        ("Shared families (7)", shared_recs),
+        ("Novel families (4)", novel_recs),
+    )
+    for th in (0.80, 0.90):
+        logger.info("=== SLIDING WINDOW RESULTS (threshold=%.2f, ratio 0.002/0.998) ===", th)
+        logger.info("%-26s | %4s | %6s | %6s | %6s | %7s", "Subset", "Img", "Prec", "Recall", "F1", "FP/ok")
+        for label, recs in buckets:
+            if not recs:
+                continue
+            m = evaluate_bucket(recs, th)
+            logger.info(
+                "%-26s | %4d | %5.1f%% | %5.1f%% | %5.1f%% | %7.2f",
+                label,
+                m["n_img"],
+                m["prec"] * 100.0,
+                m["rec"] * 100.0,
+                m["f1"] * 100.0,
+                m["fp_healthy"],
+            )
+
+    m_sh = evaluate_bucket(shared_recs, 0.90) if shared_recs else None
+    m_nv = evaluate_bucket(novel_recs, 0.90) if novel_recs else None
+    logger.info("=== PER-CLASS RECALL AT THRESHOLD 0.90 (Shared vs Novel) ===")
+    for c in range(1, 7):
+        logger.info(
+            "%-12s | %18s | %18s",
+            CLASS_NAMES[c],
+            _format_class_recall(m_sh, c),
+            _format_class_recall(m_nv, c),
+        )
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """CLI entry point for the DeepPCB unseen-groups sliding-window benchmark."""
     logging.basicConfig(level=logging.INFO, format="%(asctime)s | %(levelname)-7s | %(message)s")
@@ -172,9 +285,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     summary_path = args.split_dir / "split_summary.csv"
     if not summary_path.is_file():
-        raise FileNotFoundError(
-            f"Missing {summary_path}. Run scripts/fetch_deeppcb.py first."
-        )
+        raise FileNotFoundError(f"Missing {summary_path}. Run scripts/fetch_deeppcb.py first.")
 
     with summary_path.open(encoding="utf-8") as fh:
         rows = list(csv.DictReader(fh))
@@ -184,100 +295,19 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.limit > 0:
         test_rows = test_rows[: args.limit]
 
-    unseen_dir = args.split_dir / "unseen_test"
     model_path = find_model_path(args.model)
     interp = load_interpreter(model_path)
-
     logger.info(
         "Model: %s | Test boards: %d | stride=%d | ratio filter: 0.002/0.998",
         model_path.name,
         len(test_rows),
         args.stride,
     )
-    t0 = time.perf_counter()
-    shared_recs: list[dict[str, Any]] = []
-    novel_recs: list[dict[str, Any]] = []
 
-    for idx, row in enumerate(test_rows, start=1):
-        img_id, grp = row["id"], row["group"]
-        test_p = unseen_dir / "test_images" / f"{img_id}_test.jpg"
-        temp_p = unseen_dir / "template_images" / f"{img_id}_temp.jpg"
-        ann_p = unseen_dir / "labels" / f"{img_id}.txt"
-        if not test_p.is_file():
-            test_p = unseen_dir / "test_images" / f"{grp}_{img_id}_test.jpg"
-            temp_p = unseen_dir / "template_images" / f"{grp}_{img_id}_temp.jpg"
-            ann_p = unseen_dir / "labels" / f"{grp}_{img_id}.txt"
-        if not test_p.is_file() or not ann_p.is_file():
-            continue
-
-        raw_def, _ = scan_raw(
-            prepare_half_scale(test_p),
-            interp,
-            stride=args.stride,
-            min_conf=0.70,
-            min_ratio=0.002,
-            max_ratio=0.998,
-        )
-        raw_ok = (
-            scan_raw(
-                prepare_half_scale(temp_p),
-                interp,
-                stride=args.stride,
-                min_conf=0.70,
-                min_ratio=0.002,
-                max_ratio=0.998,
-            )[0]
-            if temp_p.is_file()
-            else None
-        )
-        rec = {"id": img_id, "group": grp, "raw_def": raw_def, "raw_ok": raw_ok, "gts": read_gts(ann_p)}
-        if train_per_group[grp] == 0:
-            novel_recs.append(rec)
-        else:
-            shared_recs.append(rec)
-
-        if idx % 50 == 0 or idx == len(test_rows):
-            logger.info("Progress: %d/%d boards (%.1fs)", idx, len(test_rows), time.perf_counter() - t0)
-
-    all_recs = shared_recs + novel_recs
-    for th in (0.80, 0.90):
-        logger.info("=== SLIDING WINDOW RESULTS (threshold=%.2f, ratio 0.002/0.998) ===", th)
-        logger.info("%-26s | %4s | %6s | %6s | %6s | %7s", "Subset", "Img", "Prec", "Recall", "F1", "FP/ok")
-        for label, recs in (
-            ("All (unseen_test)", all_recs),
-            ("Shared families (7)", shared_recs),
-            ("Novel families (4)", novel_recs),
-        ):
-            if not recs:
-                continue
-            metrics = evaluate_bucket(recs, th)
-            logger.info(
-                "%-26s | %4d | %5.1f%% | %5.1f%% | %5.1f%% | %7.2f",
-                label,
-                metrics["n_img"],
-                metrics["prec"] * 100.0,
-                metrics["rec"] * 100.0,
-                metrics["f1"] * 100.0,
-                metrics["fp_healthy"],
-            )
-
-    m_sh = evaluate_bucket(shared_recs, 0.90) if shared_recs else None
-    m_nv = evaluate_bucket(novel_recs, 0.90) if novel_recs else None
-    logger.info("=== PER-CLASS RECALL AT THRESHOLD 0.90 (Shared vs Novel) ===")
-    for c in range(1, 7):
-        sh_s = (
-            f"{m_sh['cls_tp'][c]:3d}/{m_sh['cls_tot'][c]:3d} "
-            f"({100.0 * m_sh['cls_tp'][c] / max(1, m_sh['cls_tot'][c]):5.1f}%)"
-            if m_sh
-            else "-"
-        )
-        nv_s = (
-            f"{m_nv['cls_tp'][c]:3d}/{m_nv['cls_tot'][c]:3d} "
-            f"({100.0 * m_nv['cls_tp'][c] / max(1, m_nv['cls_tot'][c]):5.1f}%)"
-            if m_nv
-            else "-"
-        )
-        logger.info("%-12s | %18s | %18s", CLASS_NAMES[c], sh_s, nv_s)
+    shared_recs, novel_recs = _scan_unseen_boards(
+        test_rows, args.split_dir / "unseen_test", train_per_group, interp, args.stride
+    )
+    _log_benchmark_tables(shared_recs, novel_recs)
     return 0
 
 

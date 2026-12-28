@@ -82,6 +82,46 @@ def _otsu_level(gray: np.ndarray) -> int:
     return int(np.argmax(var))
 
 
+def _flood_fill_component(
+    mask_bool: np.ndarray,
+    visited: np.ndarray,
+    y0: int,
+    x0: int,
+) -> tuple[int, tuple[int, int, int, int], list[tuple[int, int]]]:
+    """Extract a single 4-connected foreground component and its bounding box."""
+    h, w = mask_bool.shape
+    stack = [(y0, x0)]
+    visited[y0, x0] = True
+    pxs: list[tuple[int, int]] = []
+    min_x = max_x = x0
+    min_y = max_y = y0
+
+    while stack:
+        cy, cx = stack.pop()
+        pxs.append((cy, cx))
+        min_x = min(min_x, cx)
+        max_x = max(max_x, cx)
+        min_y = min(min_y, cy)
+        max_y = max(max_y, cy)
+        for ny, nx in ((cy - 1, cx), (cy + 1, cx), (cy, cx - 1), (cy, cx + 1)):
+            if 0 <= ny < h and 0 <= nx < w and mask_bool[ny, nx] and not visited[ny, nx]:
+                visited[ny, nx] = True
+                stack.append((ny, nx))
+
+    return len(pxs), (min_x, min_y, max_x, max_y), pxs
+
+
+def _boxes_near(
+    box: tuple[int, int, int, int],
+    ref_box: tuple[int, int, int, int],
+    pad: int,
+) -> bool:
+    """Return ``True`` if ``box`` overlaps ``ref_box`` expanded by ``pad`` pixels."""
+    bx0, by0, bx1, by1 = box
+    lx0, ly0, lx1, ly1 = ref_box
+    return bx1 >= lx0 - pad and bx0 <= lx1 + pad and by1 >= ly0 - pad and by0 <= ly1 + pad
+
+
 def _largest_card_mask(white: np.ndarray) -> np.ndarray:
     """Isolate the main bright PCB card mask while discarding background glare.
 
@@ -120,49 +160,22 @@ def _largest_card_mask(white: np.ndarray) -> np.ndarray:
 
     ys, xs = np.where(mask_bool)
     for y0, x0 in zip(ys.tolist(), xs.tolist(), strict=True):
-        if visited[y0, x0]:
-            continue
-        stack = [(y0, x0)]
-        visited[y0, x0] = True
-        pxs: list[tuple[int, int]] = []
-        min_x = max_x = x0
-        min_y = max_y = y0
-        while stack:
-            cy, cx = stack.pop()
-            pxs.append((cy, cx))
-            if cx < min_x:
-                min_x = cx
-            if cx > max_x:
-                max_x = cx
-            if cy < min_y:
-                min_y = cy
-            if cy > max_y:
-                max_y = cy
-            for ny, nx in ((cy - 1, cx), (cy + 1, cx), (cy, cx - 1), (cy, cx + 1)):
-                if 0 <= ny < h and 0 <= nx < w and mask_bool[ny, nx] and not visited[ny, nx]:
-                    visited[ny, nx] = True
-                    stack.append((ny, nx))
-        comps.append((len(pxs), (min_x, min_y, max_x, max_y), pxs))
+        if not visited[y0, x0]:
+            comps.append(_flood_fill_component(mask_bool, visited, y0, x0))
 
     if not comps:
         return np.zeros((h, w), dtype=bool)
 
     comps.sort(key=lambda c: c[0], reverse=True)
-    _, (lx0, ly0, lx1, ly1), main_px = comps[0]
+    _, main_box, main_px = comps[0]
     card = np.zeros((h, w), dtype=bool)
     for py, px in main_px:
         card[py, px] = True
 
     pad = max(8, w // 20)
     min_sub = max(25, (w * h) // 1500)
-    for area, (bx0, by0, bx1, by1), pxs in comps[1:]:
-        if (
-            area >= min_sub
-            and bx1 >= lx0 - pad
-            and bx0 <= lx1 + pad
-            and by1 >= ly0 - pad
-            and by0 <= ly1 + pad
-        ):
+    for area, box, pxs in comps[1:]:
+        if area >= min_sub and _boxes_near(box, main_box, pad):
             for py, px in pxs:
                 card[py, px] = True
     return card
@@ -222,6 +235,39 @@ def _min_area_angle(card_mask: np.ndarray) -> tuple[float, float, float]:
     return best_deg, cx, cy
 
 
+def _rotate_grayscale_and_mask(
+    arr: np.ndarray,
+    card: np.ndarray,
+    angle_deg: float,
+    cx: float,
+    cy: float,
+) -> tuple[Image.Image, np.ndarray]:
+    """Rotate the grayscale frame (bicubic) and card mask (nearest) when needed."""
+    if angle_deg == 0.0:
+        return Image.fromarray(arr, mode="L"), card
+    bg_fill = int(np.median(np.concatenate([arr[0, :], arr[-1, :], arr[:, 0], arr[:, -1]])))
+    gray_rot = Image.fromarray(arr, mode="L").rotate(
+        angle_deg, resample=Image.Resampling.BICUBIC, center=(cx, cy), fillcolor=bg_fill
+    )
+    card_rot = (
+        np.array(
+            Image.fromarray(card.astype(np.uint8) * 255, mode="L").rotate(
+                angle_deg, resample=Image.Resampling.NEAREST, center=(cx, cy), fillcolor=0
+            ),
+            dtype=np.uint8,
+        )
+        > 127
+    )
+    return gray_rot, card_rot
+
+
+def _save_optional_png(img: Image.Image, out_path: Path | None) -> None:
+    """Persist ``img`` to ``out_path`` if a destination path was provided."""
+    if out_path is not None:
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        img.save(out_path)
+
+
 def rectify_pcb_grayscale(
     gray: np.ndarray,
     out_rect_png: Path | None = None,
@@ -279,18 +325,14 @@ def rectify_pcb_grayscale(
         raise ValueError(f"guard_ratio must be in [0.0, 0.45), got {guard_ratio}.")
 
     h, w = arr.shape
-    th = _otsu_level(arr)
-    white = arr > th
+    white = arr > _otsu_level(arr)
 
-    # If the outer frame border is already bright (e.g., offline DeepPCB image), skip crop.
     border_w = np.concatenate([white[0, :], white[-1, :], white[:, 0], white[:, -1]])
     if float(border_w.mean()) > 0.25:
         rect = Image.fromarray(arr, mode="L")
         if target_px > 0 and (w != target_px or h != target_px):
             rect = rect.resize((target_px, target_px), Image.Resampling.BOX)
-        if out_rect_png is not None:
-            out_rect_png.parent.mkdir(parents=True, exist_ok=True)
-            rect.save(out_rect_png)
+        _save_optional_png(rect, out_rect_png)
         meta: dict[str, Any] = {"angle": 0.0, "raw_side": min(w, h), "out_side": rect.width}
         logger.info(
             "Bright-border bypass: skipping deskew/crop | scale %d px -> %dx%d px",
@@ -307,24 +349,7 @@ def rectify_pcb_grayscale(
     angle_deg, cx, cy = _min_area_angle(card)
     if abs(angle_deg) < 0.75:
         angle_deg = 0.0
-
-    if angle_deg != 0.0:
-        bg_fill = int(np.median(np.concatenate([arr[0, :], arr[-1, :], arr[:, 0], arr[:, -1]])))
-        gray_rot = Image.fromarray(arr, mode="L").rotate(
-            angle_deg, resample=Image.Resampling.BICUBIC, center=(cx, cy), fillcolor=bg_fill
-        )
-        card_rot = (
-            np.array(
-                Image.fromarray(card.astype(np.uint8) * 255, mode="L").rotate(
-                    angle_deg, resample=Image.Resampling.NEAREST, center=(cx, cy), fillcolor=0
-                ),
-                dtype=np.uint8,
-            )
-            > 127
-        )
-    else:
-        gray_rot = Image.fromarray(arr, mode="L")
-        card_rot = card
+    gray_rot, card_rot = _rotate_grayscale_and_mask(arr, card, angle_deg, cx, cy)
 
     col_c = card_rot.sum(axis=0)
     row_c = card_rot.sum(axis=1)
@@ -343,9 +368,7 @@ def rectify_pcb_grayscale(
 
     out_side = target_px if target_px > 0 else cropped.width
     rect = cropped.resize((out_side, out_side), Image.Resampling.BOX)
-    if out_rect_png is not None:
-        out_rect_png.parent.mkdir(parents=True, exist_ok=True)
-        rect.save(out_rect_png)
+    _save_optional_png(rect, out_rect_png)
 
     meta = {"angle": angle_deg, "raw_side": raw_side, "out_side": out_side}
     logger.info(
