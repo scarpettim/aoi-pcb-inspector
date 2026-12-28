@@ -9,11 +9,14 @@ analog IR optical-barrier front-end and status LED driver.
 Provides:
 
 1. Topological and geometric DRC (:func:`run_drc`):
+
    - Pin grid-coordinate uniqueness, board bounds, and M3 mounting-hole clearance.
    - Pairwise 2D physical component body overlap verification (in millimeters).
    - Bottom-layer copper short-circuit detection across different electrical nets.
    - Graph-based electrical continuity verification across all 19 nets.
+
 2. Closed-form analytical equations for the 3.3 V single-supply front-end:
+
    - IR LED forward current :math:`I_F` (:func:`ir_led_current`),
    - TIA virtual-ground bias :math:`V_{\\text{bias}}` (:func:`vbias_voltage`),
    - TIA output voltage :math:`V_{\\text{OUT1}}` (:func:`tia_output_voltage`),
