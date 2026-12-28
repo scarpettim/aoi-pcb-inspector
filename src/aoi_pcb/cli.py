@@ -19,8 +19,9 @@ import argparse
 import importlib.util
 import json
 import logging
+import sys
+from collections.abc import Sequence
 from pathlib import Path
-from typing import Sequence
 
 from aoi_pcb import __version__
 from aoi_pcb.pipeline import InspectionConfig, configure_logging, run_inspection
@@ -44,6 +45,7 @@ def _load_script_module(script_path: Path, module_name: str):
     if spec is None or spec.loader is None:
         raise ImportError(f"Unable to load module spec from {script_path}")
     module = importlib.util.module_from_spec(spec)
+    sys.modules[module_name] = module
     spec.loader.exec_module(module)
     return module
 
