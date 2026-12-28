@@ -183,7 +183,7 @@ The tables below mirror Tables 7–8 of [report/main.tex](report/main.tex) and w
 | 100 Hz flicker rejection (`TP1 → TP2`) | `-16.1 dB` | *TBD* | RC `f_c = 15.9 Hz` |
 | Schmitt thresholds `V_TL / V_TH (ΔV_H)` | `1.66 V / 1.91 V (249 mV)` | *TBD* | `V_ref = 1.80 V` |
 | Digital trigger `TP3 / D11` (`LOW / HIGH`) | `0.02 V / 3.28 V` | *TBD* | `MCP6002` RRIO |
-| 24-card physical suite (`#01–#24`, `60 × 60 mm`, 4 novel families) | 3 `PASS` / 27 defects (`LG-Cu`) + palette A/B + `CAL-FOV/MTF` | *TBD* | `0°` & `±10°` tilt poses |
+| 24-card physical suite (`#01–#24`, `60 × 60 mm`, 4 novel families) | 3 `PASS` / 25 defects (`LG-Cu`) + palette A/B + `CAL-FOV/MTF` | *TBD* | `0°` & `±10°` tilt poses |
 
 ---
 
