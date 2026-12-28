@@ -1,0 +1,9 @@
+---
+exclude_paths:
+  - "hardware/models/model_data_large.h"
+  - "hardware/rig_3d/preview_rig_3d_v11.html"
+  - "hardware/rig_3d/stl/**"
+  - "hardware/printables/**"
+  - "training/progetto_electronics_PCB_Micro_CNN.ipynb"
+  - "report/**"
+  - "docs/_build/**"
