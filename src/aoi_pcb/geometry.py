@@ -119,7 +119,7 @@ def _largest_card_mask(white: np.ndarray) -> np.ndarray:
     comps: list[tuple[int, tuple[int, int, int, int], list[tuple[int, int]]]] = []
 
     ys, xs = np.where(mask_bool)
-    for y0, x0 in zip(ys.tolist(), xs.tolist()):
+    for y0, x0 in zip(ys.tolist(), xs.tolist(), strict=True):
         if visited[y0, x0]:
             continue
         stack = [(y0, x0)]

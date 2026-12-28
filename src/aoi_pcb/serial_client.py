@@ -26,8 +26,8 @@ from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
 import numpy as np
-from PIL import Image
 import serial
+from PIL import Image
 from serial.tools import list_ports
 
 __author__ = "Michele Scarpetti"
