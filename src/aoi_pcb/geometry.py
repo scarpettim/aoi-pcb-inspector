@@ -280,7 +280,7 @@ def rectify_pcb_grayscale(
 
     h, w = arr.shape
     th = _otsu_level(arr)
-    white = arr >= th
+    white = arr > th
 
     # If the outer frame border is already bright (e.g., offline DeepPCB image), skip crop.
     border_w = np.concatenate([white[0, :], white[-1, :], white[:, 0], white[:, -1]])
