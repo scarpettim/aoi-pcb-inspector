@@ -14,6 +14,7 @@ engines:
       - "requirements-dev.txt"
 exclude_paths:
   - "hardware/models/model_data_large.h"
+  - "hardware/rig_3d/generate_rig_3d_v11.py"
   - "hardware/rig_3d/preview_rig_3d_v11.html"
   - "hardware/rig_3d/stl/**"
   - "hardware/printables/**"

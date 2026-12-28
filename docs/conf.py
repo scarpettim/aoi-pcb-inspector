@@ -10,7 +10,7 @@ sys.path.insert(0, str(ROOT / "src"))
 sys.path.insert(0, str(ROOT / "hardware" / "circuit_ir"))
 
 project = "aoi-pcb-inspector"
-copyright = "2026, Michele Scarpetti"
+copyright = "2026, Michele Scarpetti"  # pylint: disable=redefined-builtin
 author = "Michele Scarpetti"
 release = "0.4.0"
 version = "0.4.0"
