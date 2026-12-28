@@ -1,0 +1,29 @@
+cff-version: 1.2.0
+title: "aoi-pcb-inspector"
+message: "If you use this software or hardware design in your research or teaching, please cite it using the metadata below."
+type: software
+version: "0.4.0"
+date-released: "2026-12-28"
+license: GPL-3.0-or-later
+repository-code: "https://github.com/scarpettim/aoi-pcb-inspector"
+url: "https://github.com/scarpettim/aoi-pcb-inspector"
+authors:
+  - family-names: "Scarpetti"
+    given-names: "Michele"
+    email: "scarpettim@gmail.com"
+    affiliation: "Alma Mater Studiorum - University of Bologna, Department of Physics and Astronomy 'Augusto Righi'"
+keywords:
+  - automated-optical-inspection
+  - pcb-defect-detection
+  - tinyml
+  - int8-quantization
+  - arduino-nano-33-ble-sense
+  - ov7675
+  - analog-front-end
+  - applied-physics
+abstract: >-
+  Compact template-free Automated Optical Inspection (AOI) benchtop station for
+  bare Printed Circuit Boards combining an analog IR optical-barrier front-end,
+  a parametric 3D-printed mechanical rig, an Arduino Nano 33 BLE Sense OV7675
+  DVP streaming node, headless ImageJ Otsu preprocessing, and an INT8-quantized
+  Micro-CNN classifier.
