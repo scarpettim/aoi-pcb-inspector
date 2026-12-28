@@ -14,7 +14,7 @@ Michele Scarpetti <scarpettim@gmail.com>
 from __future__ import annotations
 
 import logging
-import subprocess
+import webbrowser
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -251,7 +251,7 @@ def run_inspection(
             active_client.set_led(is_pass)
 
         if config.open_report:
-            subprocess.run(["open", str(out_ann)], check=False)
+            webbrowser.open(out_ann.resolve().as_uri())
 
         return InspectionResult(
             is_pass=is_pass,

@@ -73,18 +73,21 @@ def download_deeppcb(dest_dir: Path, method: str = "git") -> Path:
         return pcb_data
 
     dest_dir.parent.mkdir(parents=True, exist_ok=True)
-    if method == "git" and shutil.which("git"):
+    git_bin = shutil.which("git")
+    if method == "git" and git_bin is not None:
         logger.info("Cloning DeepPCB (shallow) into %s ...", dest_dir)
         proc = subprocess.run(
-            ["git", "clone", "--depth", "1", DEEPPCB_GIT_URL, str(dest_dir)],
+            [git_bin, "clone", "--depth", "1", DEEPPCB_GIT_URL, str(dest_dir)],
             capture_output=True,
             text=True,
         )
         if proc.returncode != 0:
             raise RuntimeError(f"git clone failed:\n{proc.stderr}")
     else:
+        if not DEEPPCB_ZIP_URL.startswith("https://"):
+            raise ValueError(f"Refusing non-HTTPS archive URL: {DEEPPCB_ZIP_URL}")
         logger.info("Downloading DeepPCB ZIP archive from %s ...", DEEPPCB_ZIP_URL)
-        with urllib.request.urlopen(DEEPPCB_ZIP_URL, timeout=60) as resp:
+        with urllib.request.urlopen(DEEPPCB_ZIP_URL, timeout=60) as resp:  # nosec B310
             archive_bytes = resp.read()
         with zipfile.ZipFile(io.BytesIO(archive_bytes)) as zf:
             tmp_extract = dest_dir.parent / "_deeppcb_tmp_extract"

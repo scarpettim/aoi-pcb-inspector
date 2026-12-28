@@ -1,4 +1,17 @@
 ---
+engines:
+  ruff:
+    exclude_paths:
+      - "requirements.txt"
+      - "requirements-dev.txt"
+  flake8:
+    exclude_paths:
+      - "requirements.txt"
+      - "requirements-dev.txt"
+  pylint:
+    exclude_paths:
+      - "requirements.txt"
+      - "requirements-dev.txt"
 exclude_paths:
   - "hardware/models/model_data_large.h"
   - "hardware/rig_3d/preview_rig_3d_v11.html"

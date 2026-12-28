@@ -41,7 +41,8 @@ classifiers = [
 ]
 dependencies = [
     "numpy>=1.24",
-    "pillow>=10.0",
+    "pillow>=12.3.0; python_version < '3.11'",
+    "pillow>=13.0.0; python_version >= '3.11'",
     "pyserial>=3.5",
     "ai-edge-litert>=1.0",
 ]
